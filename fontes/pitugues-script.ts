@@ -91,6 +91,20 @@ export function criarDescritoresSintaticosDom(): Record<string, InformacaoElemen
       tipo: 'qualquer',
       subElementos: [{ nome: 'mensagem', tipo: 'qualquer' }],
     },
+    querySelector: {
+      nome: 'querySelector',
+      tipo: 'qualquer',
+      subElementos: [{ nome: 'seletor', tipo: 'texto' }],
+    },
+    addEventListener: {
+      nome: 'addEventListener',
+      tipo: 'qualquer',
+      subElementos: [
+        { nome: 'alvo', tipo: 'qualquer' },
+        { nome: 'evento', tipo: 'texto' },
+        { nome: 'callback', tipo: 'função' },
+      ],
+    },
   };
 }
 
@@ -127,6 +141,173 @@ export function registrarImportacoesDeDomNoAvaliador(avaliadorSintatico: unknown
 
       this.pilhaEscopos.definirInformacoesVariavel(simboloImportado, descritoresDom[simboloImportado]);
     }
+  };
+}
+
+function resolverValorDom(valor: unknown): unknown {
+  if (valor && typeof valor === 'object' && 'valor' in (valor as Record<string, unknown>)) {
+    return (valor as { valor: unknown }).valor;
+  }
+
+  return valor;
+}
+
+function resolverElementoDom(alvo: unknown): HTMLElement | Document | null {
+  const alvoResolvido = resolverValorDom(alvo);
+
+  if (typeof alvoResolvido === 'string') {
+    return document.getElementById(alvoResolvido) ?? document.querySelector(alvoResolvido);
+  }
+
+  if (alvoResolvido === window.document) {
+    return window.document;
+  }
+
+  if (alvoResolvido instanceof HTMLElement) {
+    return alvoResolvido;
+  }
+
+  if (
+    alvoResolvido &&
+    typeof alvoResolvido === 'object' &&
+    'addEventListener' in (alvoResolvido as Record<string, unknown>) &&
+    typeof (alvoResolvido as { addEventListener?: unknown }).addEventListener === 'function'
+  ) {
+    return alvoResolvido as HTMLElement;
+  }
+
+  return null;
+}
+
+async function chamarCallbackDom(
+  interpretador: unknown,
+  callback: unknown,
+  eventoDom: Event
+): Promise<void> {
+  const callbackResolvido = resolverValorDom(callback);
+
+  if (
+    callbackResolvido &&
+    typeof (callbackResolvido as { chamar?: unknown }).chamar === 'function'
+  ) {
+    await (callbackResolvido as {
+      chamar: (visitante: unknown, argumentos: unknown[]) => Promise<unknown>;
+    }).chamar(interpretador, [eventoDom]);
+    return;
+  }
+
+  if (typeof callbackResolvido === 'function') {
+    await callbackResolvido(eventoDom);
+  }
+}
+
+function registrarEventoDom(
+  interpretador: unknown,
+  elementoDom: HTMLElement | Document,
+  evento: unknown,
+  callback: unknown
+): void {
+  const nomeEvento = String(resolverValorDom(evento));
+
+  // Usa o addEventListener nativo do protótipo: o método da instância pode
+  // ter sido preparado por prepararElementoDom(), e registrar por ele
+  // envolveria o callback duas vezes.
+  const adicionarEventoNativo = EventTarget.prototype.addEventListener;
+
+  adicionarEventoNativo.call(elementoDom, nomeEvento, (eventoDom: Event) => {
+    chamarCallbackDom(interpretador, callback, eventoDom).catch((erro) => {
+      console.error('[pitugues-script] Erro ao executar callback de evento DOM:', erro);
+    });
+  });
+}
+
+const elementosPreparados = new WeakSet<object>();
+
+/**
+ * Permite `elemento.addEventListener("click", funcao() { ... })` em Pituguês:
+ * o callback da linguagem não é uma função JavaScript, então o método nativo
+ * do elemento retornado por querySelector() é envolvido uma única vez para
+ * traduzir a chamada. Callbacks JavaScript comuns continuam funcionando.
+ */
+function prepararElementoDom<T extends Element>(elemento: T, interpretador: unknown): T {
+  if (elementosPreparados.has(elemento)) {
+    return elemento;
+  }
+  elementosPreparados.add(elemento);
+
+  const adicionarEventoOriginal = elemento.addEventListener.bind(elemento);
+  elemento.addEventListener = ((
+    nomeEvento: string,
+    callback: unknown,
+    opcoes?: boolean | AddEventListenerOptions
+  ) => {
+    if (
+      callback &&
+      typeof callback === 'object' &&
+      typeof (callback as { chamar?: unknown }).chamar === 'function'
+    ) {
+      adicionarEventoOriginal(
+        nomeEvento,
+        (eventoDom: Event) => {
+          chamarCallbackDom(interpretador, callback, eventoDom).catch((erro) => {
+            console.error('[pitugues-script] Erro ao executar callback de evento DOM:', erro);
+          });
+        },
+        opcoes
+      );
+      return;
+    }
+
+    adicionarEventoOriginal(
+      nomeEvento,
+      callback as EventListenerOrEventListenerObject,
+      opcoes
+    );
+  }) as typeof elemento.addEventListener;
+
+  return elemento;
+}
+
+export function criarSimbolosDom(interpretador: unknown): Record<string, unknown> {
+  const deleguaComEstruturas = window.Delegua;
+
+  const criarFuncaoPadrao = (valorAridade: number, funcao: (...argumentos: unknown[]) => unknown) => {
+    if (deleguaComEstruturas?.FuncaoPadrao) {
+      return new deleguaComEstruturas.FuncaoPadrao(valorAridade, funcao);
+    }
+
+    return funcao;
+  };
+
+  const registrarEvento = (_visitante: unknown, alvo: unknown, evento: unknown, callback: unknown) => {
+    const elementoDom = resolverElementoDom(alvo);
+    if (!elementoDom) {
+      return null;
+    }
+
+    registrarEventoDom(interpretador, elementoDom, evento, callback);
+    return null;
+  };
+
+  const bind = criarFuncaoPadrao(3, registrarEvento);
+  const addEventListener = criarFuncaoPadrao(3, registrarEvento);
+
+  const querySelector = criarFuncaoPadrao(1, (_visitante: unknown, seletor: unknown) => {
+    const elemento = document.querySelector(String(resolverValorDom(seletor)));
+    return elemento ? prepararElementoDom(elemento, interpretador) : null;
+  });
+
+  const alerta = criarFuncaoPadrao(1, (_visitante: unknown, mensagem: unknown) => {
+    window.alert(String(resolverValorDom(mensagem)));
+    return null;
+  });
+
+  return {
+    bind,
+    document: window.document,
+    alert: alerta,
+    querySelector,
+    addEventListener,
   };
 }
 
@@ -435,7 +616,7 @@ class PituguesTempoExecucaoNavegador {
       throw new Error('Nao foi possivel acessar o escopo global do interpretador para registrar o modulo dom.');
     }
 
-    const simbolosDom = this.criarSimbolosDom(interpretador);
+    const simbolosDom = criarSimbolosDom(interpretador);
 
     for (const simboloImportado of simbolosImportados) {
       if (!(simboloImportado in simbolosDom)) {
@@ -444,94 +625,6 @@ class PituguesTempoExecucaoNavegador {
 
       pilhaEscopos.definirVariavel(simboloImportado, simbolosDom[simboloImportado]);
     }
-  }
-
-  private criarSimbolosDom(interpretador: unknown): Record<string, unknown> {
-    const deleguaComEstruturas = window.Delegua;
-
-    const criarFuncaoPadrao = (valorAridade: number, funcao: (...argumentos: unknown[]) => unknown) => {
-      if (deleguaComEstruturas.FuncaoPadrao) {
-        return new deleguaComEstruturas.FuncaoPadrao(valorAridade, funcao);
-      }
-
-      return funcao;
-    };
-
-    const bind = criarFuncaoPadrao(3, async (_visitante: unknown, alvo: unknown, evento: unknown, funcao: unknown) => {
-      const elementoDom = this.resolverElementoDom(alvo);
-      if (!elementoDom) {
-        return null;
-      }
-
-      const nomeEvento = String(this.resolverValorDom(evento));
-      const callbackDelegua = this.resolverValorDom(funcao);
-
-      elementoDom.addEventListener(nomeEvento, async (eventoDom: Event) => {
-        try {
-          if (callbackDelegua && typeof (callbackDelegua as { chamar?: unknown }).chamar === 'function') {
-            await (callbackDelegua as { chamar: (visitante: unknown, argumentos: unknown[]) => Promise<unknown> }).chamar(
-              interpretador,
-              [eventoDom]
-            );
-            return;
-          }
-
-          if (typeof callbackDelegua === 'function') {
-            await callbackDelegua(eventoDom);
-          }
-        } catch (erro) {
-          console.error('[pitugues-script] Erro ao executar callback de bind():', erro);
-        }
-      });
-
-      return null;
-    });
-
-    const alerta = criarFuncaoPadrao(1, (_visitante: unknown, mensagem: unknown) => {
-      window.alert(String(this.resolverValorDom(mensagem)));
-      return null;
-    });
-
-    return {
-      bind,
-      document: window.document,
-      alert: alerta,
-    };
-  }
-
-  private resolverValorDom(valor: unknown): unknown {
-    if (valor && typeof valor === 'object' && 'valor' in (valor as Record<string, unknown>)) {
-      return (valor as { valor: unknown }).valor;
-    }
-
-    return valor;
-  }
-
-  private resolverElementoDom(alvo: unknown): HTMLElement | Document | null {
-    const alvoResolvido = this.resolverValorDom(alvo);
-
-    if (typeof alvoResolvido === 'string') {
-      return document.getElementById(alvoResolvido) ?? document.querySelector(alvoResolvido);
-    }
-
-    if (alvoResolvido === window.document) {
-      return window.document;
-    }
-
-    if (alvoResolvido instanceof HTMLElement) {
-      return alvoResolvido;
-    }
-
-    if (
-      alvoResolvido &&
-      typeof alvoResolvido === 'object' &&
-      'addEventListener' in (alvoResolvido as Record<string, unknown>) &&
-      typeof (alvoResolvido as { addEventListener?: unknown }).addEventListener === 'function'
-    ) {
-      return alvoResolvido as HTMLElement;
-    }
-
-    return null;
   }
 
   private proximoIdScript(): string {
